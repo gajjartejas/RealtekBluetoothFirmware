@@ -87,6 +87,7 @@ static bool enableBleFix = false;
 static uint16_t leMaxInterval = 0;
 // Optional max BLE peripheral latency in events (boot-arg: rtbtlelat=0..499, -1 = disabled)
 static int32_t leMaxLatency = -1;
+static bool enableCompatDbg = false;
 static IOSimpleLock *g_bundledOwnerLock = nullptr;
 
 void *CRealtekBTPatcher::_hookPipeInstance = nullptr;
@@ -110,6 +111,7 @@ bool CRealtekBTPatcher::init()
         g_bundledOwnerLock = IOSimpleLockAlloc();
     PE_parse_boot_argn("rtbtidle", &idleTimeoutMs, sizeof(idleTimeoutMs));
     enableBleFix = checkKernelArgument("-rtbtlefix");
+    enableCompatDbg = checkKernelArgument("-rtbtcompatdbg");
     uint32_t rawInterval = 0;
     if (PE_parse_boot_argn("rtbtleint", &rawInterval, sizeof(rawInterval)) && rawInterval > 0) {
         if (rawInterval < 6)
@@ -406,8 +408,8 @@ static bool clampLeIntervalTuple(uint8_t *minPtr, uint8_t *maxPtr, uint8_t *latP
         modified = true;
     }
 
-    if (modified) {
-        DBGLOG(DRV_NAME, "clamped LE conn params (0x%04x): interval %u..%u -> %u..%u, lat %u -> %u",
+    if (modified && enableCompatDbg) {
+        SYSLOG(DRV_NAME, "clamped LE conn params (0x%04x): interval %u..%u -> %u..%u, lat %u -> %u",
                opcode, oldMin, oldMax, newMin, newMax, oldLat, newLat);
     }
     return modified;
@@ -463,6 +465,24 @@ static bool clampLeConnParams(HciCommandHdr *hdr, uint32_t availLen)
     }
 }
 
+struct HciOutDescOwner {
+    void *owner;
+    IOUSBHostCompletionAction action;
+    IOBufferMemoryDescriptor *desc;
+};
+
+static void hciOutDescCompletion(void *owner, void *parameter, IOReturn status, uint32_t bytesTransferred)
+{
+    HciOutDescOwner *ctx = (HciOutDescOwner *)owner;
+    if (ctx->desc) {
+        ctx->desc->complete(kIODirectionOut);
+        ctx->desc->release();
+    }
+    if (ctx->action)
+        ctx->action(ctx->owner, parameter, status, bytesTransferred);
+    delete ctx;
+}
+
 IOReturn CRealtekBTPatcher::newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout)
 {
     IOUSBHostDevice *dev = OSDynamicCast(IOUSBHostDevice, reinterpret_cast<OSObject *>(that));
@@ -472,6 +492,7 @@ IOReturn CRealtekBTPatcher::newHostDeviceRequest(void *that, IOService *provider
 
     HciCommandHdr *hdr = nullptr;
     char hciBuf[MAX_HCI_BUF_LEN] = {0};
+    IOBufferMemoryDescriptor *replacementDesc = nullptr;
 
     // HCI commands arrive as Host-to-Device (OUT) USB class device requests with a data stage
     // of at least one HCI command header (request.wLength >= sizeof(HciCommandHdr)).
@@ -487,15 +508,29 @@ IOReturn CRealtekBTPatcher::newHostDeviceRequest(void *that, IOService *provider
                 readLen = (uint32_t)min(min(descriptor->getLength(), (IOByteCount)reqLen), (IOByteCount)MAX_HCI_BUF_LEN);
                 descriptor->readBytes(0, hciBuf, readLen);
             }
-            if (readLen >= sizeof(HciCommandHdr) && clampLeConnParams((HciCommandHdr *)hciBuf, readLen)) {
+            bool clamped = (readLen >= sizeof(HciCommandHdr)) && clampLeConnParams((HciCommandHdr *)hciBuf, readLen);
+            bool needReplacement = false;
+            if (clamped) {
                 IOByteCount written = descriptor->writeBytes(0, hciBuf, readLen);
                 if (written != readLen) {
-                    DBGLOG(DRV_NAME, "failed to write clamped LE conn params (%llu/%u bytes)",
-                           (unsigned long long)written, readLen);
+                    needReplacement = true;
+                    if (enableCompatDbg) {
+                        SYSLOG(DRV_NAME, "descriptor->writeBytes returned %llu/%u; using replacement IOBufferMemoryDescriptor",
+                               (unsigned long long)written, readLen);
+                    }
                 }
             }
             if (getKernelVersion() >= KernelVersion::Sequoia) {
                 descriptor->complete(kIODirectionOut);
+            }
+            if (needReplacement) {
+                replacementDesc = IOBufferMemoryDescriptor::withBytes(hciBuf, readLen, kIODirectionOut);
+                if (replacementDesc) {
+                    if (replacementDesc->prepare(kIODirectionOut) != kIOReturnSuccess) {
+                        replacementDesc->release();
+                        replacementDesc = nullptr;
+                    }
+                }
             }
         }
         if (readLen >= sizeof(HciCommandHdr))
@@ -548,6 +583,29 @@ IOReturn CRealtekBTPatcher::newHostDeviceRequest(void *that, IOService *provider
             remoteReadSCount = 1;
             g_leMetaStage = 0;
         }
+    }
+
+    if (replacementDesc != nullptr) {
+        if (completion != nullptr) {
+            HciOutDescOwner *ctx = new HciOutDescOwner;
+            ctx->owner = completion->owner;
+            ctx->action = completion->action;
+            ctx->desc = replacementDesc;
+            IOUSBHostCompletion wrapped = *completion;
+            wrapped.owner = ctx;
+            wrapped.action = hciOutDescCompletion;
+            IOReturn ret = FunctionCast(newHostDeviceRequest, callbackRTBTPatcher->oldHostDeviceRequest)(that, provider, request, data, replacementDesc, length, &wrapped, timeout);
+            if (ret != kIOReturnSuccess) {
+                replacementDesc->complete(kIODirectionOut);
+                replacementDesc->release();
+                delete ctx;
+            }
+            return ret;
+        }
+        IOReturn ret = FunctionCast(newHostDeviceRequest, callbackRTBTPatcher->oldHostDeviceRequest)(that, provider, request, data, replacementDesc, length, nullptr, timeout);
+        replacementDesc->complete(kIODirectionOut);
+        replacementDesc->release();
+        return ret;
     }
 
     return FunctionCast(newHostDeviceRequest, callbackRTBTPatcher->oldHostDeviceRequest)(that, provider, request, data, descriptor, length, completion, timeout);
