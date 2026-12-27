@@ -82,6 +82,11 @@ static KernelPatcher::KextInfo RealtekBTPatcher_IOUsbHostInfo {
 static uint32_t idleTimeoutMs = 2000;
 // Optional BLE workarounds on Monterey+ / Tahoe (enable with -rtbtlefix)
 static bool enableBleFix = false;
+// Optional max BLE connection interval in 1.25 ms units (boot-arg: rtbtleint=6..3200, 0 = disabled)
+// Example: rtbtleint=6 -> 7.50 ms (~133 Hz), rtbtleint=9 -> 11.25 ms (~89 Hz)
+static uint16_t leMaxInterval = 0;
+// Optional max BLE peripheral latency in events (boot-arg: rtbtlelat=0..499, -1 = disabled)
+static int32_t leMaxLatency = -1;
 static IOSimpleLock *g_bundledOwnerLock = nullptr;
 
 void *CRealtekBTPatcher::_hookPipeInstance = nullptr;
@@ -105,6 +110,20 @@ bool CRealtekBTPatcher::init()
         g_bundledOwnerLock = IOSimpleLockAlloc();
     PE_parse_boot_argn("rtbtidle", &idleTimeoutMs, sizeof(idleTimeoutMs));
     enableBleFix = checkKernelArgument("-rtbtlefix");
+    uint32_t rawInterval = 0;
+    if (PE_parse_boot_argn("rtbtleint", &rawInterval, sizeof(rawInterval)) && rawInterval > 0) {
+        if (rawInterval < 6)
+            rawInterval = 6;
+        else if (rawInterval > 3200)
+            rawInterval = 3200;
+        leMaxInterval = (uint16_t)rawInterval;
+    }
+    uint32_t rawLatency = 0;
+    if (PE_parse_boot_argn("rtbtlelat", &rawLatency, sizeof(rawLatency))) {
+        if (rawLatency > 499)
+            rawLatency = 499;
+        leMaxLatency = (int32_t)rawLatency;
+    }
 
     if (getKernelVersion() < KernelVersion::Monterey) {
         lilu.onKextLoadForce(&RealtekBTPatcher_IOBluetoothInfo, 1,
@@ -248,6 +267,9 @@ void CRealtekBTPatcher::processKext(KernelPatcher &patcher, size_t index, mach_v
 #define HCI_OP_LE_READ_REMOTE_FEATURES  0x2016
 #define HCI_OP_LE_CREATE_CONNECTION     0x200D
 #define HCI_OP_LE_CREATE_CONNECTION_CANCEL 0x200E
+#define HCI_OP_LE_CONNECTION_UPDATE     0x2013
+#define HCI_OP_LE_REMOTE_CONN_PARAM_REQ_REPLY 0x2020
+#define HCI_OP_LE_EXT_CREATE_CONNECTION 0x2043
 #define HCI_EVT_LE_META                 0x3E
 #define HCI_EVT_LE_META_CONNECTION_COMPLETE 0x01
 #define HCI_EVT_LE_META_READ_REMOTE_FEATURES_COMPLETE 0x04
@@ -349,6 +371,98 @@ static void releaseBundledOwner(AsyncOwnerData *owner, uint32_t completed)
     IOSimpleLockUnlock(g_bundledOwnerLock);
 }
 
+static inline uint16_t readLE16(const uint8_t *p)
+{
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline void writeLE16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+static bool clampLeIntervalTuple(uint8_t *minPtr, uint8_t *maxPtr, uint8_t *latPtr, uint16_t opcode)
+{
+    bool modified = false;
+    uint16_t oldMin = readLE16(minPtr);
+    uint16_t oldMax = readLE16(maxPtr);
+    uint16_t oldLat = readLE16(latPtr);
+    uint16_t newMin = oldMin;
+    uint16_t newMax = oldMax;
+    uint16_t newLat = oldLat;
+
+    if (leMaxInterval >= 6 && (oldMax > leMaxInterval || oldMin > leMaxInterval)) {
+        newMax = (oldMax > leMaxInterval) ? leMaxInterval : oldMax;
+        newMin = (oldMin > newMax) ? 6 : oldMin;
+        writeLE16(minPtr, newMin);
+        writeLE16(maxPtr, newMax);
+        modified = true;
+    }
+
+    if (leMaxLatency >= 0 && oldLat > (uint16_t)leMaxLatency) {
+        newLat = (uint16_t)leMaxLatency;
+        writeLE16(latPtr, newLat);
+        modified = true;
+    }
+
+    if (modified) {
+        DBGLOG(DRV_NAME, "clamped LE conn params (0x%04x): interval %u..%u -> %u..%u, lat %u -> %u",
+               opcode, oldMin, oldMax, newMin, newMax, oldLat, newLat);
+    }
+    return modified;
+}
+
+static bool clampLeConnParams(HciCommandHdr *hdr, uint32_t availLen)
+{
+    if ((leMaxInterval < 6 && leMaxLatency < 0) || hdr == nullptr || availLen < sizeof(HciCommandHdr))
+        return false;
+
+    uint32_t paramLen = hdr->len;
+    if (sizeof(HciCommandHdr) + paramLen > availLen)
+        return false;
+
+    switch (hdr->opcode) {
+        case HCI_OP_LE_CREATE_CONNECTION:
+            if (paramLen >= 25) {
+                return clampLeIntervalTuple(&hdr->data[13], &hdr->data[15], &hdr->data[17], hdr->opcode);
+            }
+            return false;
+
+        case HCI_OP_LE_CONNECTION_UPDATE:
+        case HCI_OP_LE_REMOTE_CONN_PARAM_REQ_REPLY:
+            if (paramLen >= 14) {
+                return clampLeIntervalTuple(&hdr->data[2], &hdr->data[4], &hdr->data[6], hdr->opcode);
+            }
+            return false;
+
+        case HCI_OP_LE_EXT_CREATE_CONNECTION: {
+            if (paramLen < 10)
+                return false;
+            uint8_t initPhys = hdr->data[9];
+            uint32_t offset = 10;
+            bool modified = false;
+            for (uint8_t bit = 0; bit < 3; bit++) {
+                if ((initPhys & (1U << bit)) == 0)
+                    continue;
+                if (offset + 16 > paramLen)
+                    break;
+                // Per-PHY block: Scan_Interval(2), Scan_Window(2), Conn_Interval_Min(2),
+                // Conn_Interval_Max(2), Max_Latency(2), Supervision_Timeout(2), CE_Min(2), CE_Max(2)
+                if (clampLeIntervalTuple(&hdr->data[offset + 4], &hdr->data[offset + 6],
+                                         &hdr->data[offset + 8], hdr->opcode)) {
+                    modified = true;
+                }
+                offset += 16;
+            }
+            return modified;
+        }
+
+        default:
+            return false;
+    }
+}
+
 IOReturn CRealtekBTPatcher::newHostDeviceRequest(void *that, IOService *provider, StandardUSB::DeviceRequest &request, void *data, IOMemoryDescriptor *descriptor, unsigned int &length, IOUSBHostCompletion *completion, unsigned int timeout)
 {
     IOUSBHostDevice *dev = OSDynamicCast(IOUSBHostDevice, reinterpret_cast<OSObject *>(that));
@@ -372,6 +486,13 @@ IOReturn CRealtekBTPatcher::newHostDeviceRequest(void *that, IOService *provider
             if (descriptor->getLength() > 0) {
                 readLen = (uint32_t)min(min(descriptor->getLength(), (IOByteCount)reqLen), (IOByteCount)MAX_HCI_BUF_LEN);
                 descriptor->readBytes(0, hciBuf, readLen);
+            }
+            if (readLen >= sizeof(HciCommandHdr) && clampLeConnParams((HciCommandHdr *)hciBuf, readLen)) {
+                IOByteCount written = descriptor->writeBytes(0, hciBuf, readLen);
+                if (written != readLen) {
+                    DBGLOG(DRV_NAME, "failed to write clamped LE conn params (%llu/%u bytes)",
+                           (unsigned long long)written, readLen);
+                }
             }
             if (getKernelVersion() >= KernelVersion::Sequoia) {
                 descriptor->complete(kIODirectionOut);
@@ -398,6 +519,7 @@ IOReturn CRealtekBTPatcher::newHostDeviceRequest(void *that, IOService *provider
         }
     } else if (isHciClassRequest && data != nullptr && reqLen >= sizeof(HciCommandHdr)) {
         hdr = (HciCommandHdr *)data;
+        clampLeConnParams(hdr, reqLen);
     }
 
     if (hdr) {

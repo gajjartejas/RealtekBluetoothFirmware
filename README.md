@@ -79,6 +79,8 @@ Key features:
 | `-rtbtcompatbeta` | Enable `RealtekBTPatcher.kext` on unsupported/beta macOS versions |
 | `rtbtidle=<ms>` | Set USB idle suspend timeout in milliseconds (default: `2000`, `0` to disable) |
 | `-rtbtlefix` | Enable BLE HID workarounds on macOS 12+ (Monterey – Tahoe): single-event LE Data Length Change injection and LE Create Connection Cancel completion repair |
+| `rtbtleint=<units>` | Clamp max BLE connection interval in `1.25 ms` units (`6`–`3200`, disabled by default). Example: `rtbtleint=9` (`7.50–11.25 ms`, ~89–133 Hz) or `rtbtleint=6` (`7.50 ms`, ~133 Hz) |
+| `rtbtlelat=<events>` | Cap max BLE peripheral latency in connection events (`0`–`499`, disabled by default). Example: `rtbtlelat=0` disables idle event skipping (uses more mouse battery) |
 
 See [docs/RTL8821CE-LE-HID-Tahoe.md](docs/RTL8821CE-LE-HID-Tahoe.md) for technical details on the single-event LE Data Length Change fix and cancel-complete repair (verified on `RTL8821CE` under macOS Tahoe).
 
